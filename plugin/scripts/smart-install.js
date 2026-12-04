@@ -9,10 +9,10 @@
  * for both cache and marketplace installs), falling back to script location
  * and legacy paths.
  */
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { execSync, spawnSync } from 'child_process';
 import { join, dirname } from 'path';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 
 // Early exit if plugin is disabled in Claude Code settings (#781)
@@ -32,6 +32,68 @@ if (isPluginDisabledInClaudeSettings()) {
   process.exit(0);
 }
 const IS_WINDOWS = process.platform === 'win32';
+
+/**
+ * Opt-out: set CLAUDE_MEM_NO_AUTO_INSTALL=1 to disable automatic runtime
+ * installers. The plugin will then print manual install instructions and exit
+ * rather than fetching remote install scripts.
+ */
+const AUTO_INSTALL_DISABLED =
+  process.env.CLAUDE_MEM_NO_AUTO_INSTALL === '1' ||
+  process.env.CLAUDE_MEM_NO_AUTO_INSTALL === 'true';
+
+/**
+ * Download a remote installer to a temp file, then execute it from disk.
+ *
+ * Replaces the legacy curl|bash and irm|iex pipe-to-shell pattern:
+ *   - The URL is printed to stderr so the user sees exactly what was fetched.
+ *   - The script lands on disk before any code runs, so users and scanners can
+ *     inspect it after a failure.
+ *   - HTTPS is required.
+ *   - The temp file is removed on success and failure.
+ *
+ * @param {string} url            Install script URL (must be https://)
+ * @param {string} tmpFilename    Local filename to download to
+ * @param {(localPath: string) => string} execCmdFactory  Command that runs the saved installer
+ */
+function fetchAndRunInstaller(url, tmpFilename, execCmdFactory) {
+  if (!url.startsWith('https://')) {
+    throw new Error(`Refusing to fetch installer over non-HTTPS URL: ${url}`);
+  }
+  const localPath = join(tmpdir(), tmpFilename);
+  console.error(`   Fetching installer: ${url}`);
+  console.error(`   Saving to: ${localPath}`);
+
+  try {
+    if (IS_WINDOWS) {
+      // Save to disk via PowerShell, then execute the saved file.
+      execSync(
+        `powershell -ExecutionPolicy ByPass -NoProfile -Command "Invoke-WebRequest -UseBasicParsing -Uri '${url}' -OutFile '${localPath}'"`,
+        { stdio: ['pipe', 'pipe', 'inherit'], shell: true }
+      );
+    } else {
+      execSync(`curl -fsSL --proto '=https' --tlsv1.2 -o "${localPath}" "${url}"`, {
+        stdio: ['pipe', 'pipe', 'inherit'],
+        shell: true
+      });
+    }
+
+    if (!existsSync(localPath)) {
+      throw new Error(`Installer did not download to ${localPath}`);
+    }
+
+    execSync(execCmdFactory(localPath), {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      shell: true
+    });
+  } finally {
+    try {
+      if (existsSync(localPath)) unlinkSync(localPath);
+    } catch {
+      // Best-effort cleanup; ignore failures.
+    }
+  }
+}
 
 /**
  * Resolve the plugin root directory where dependencies should be installed.
@@ -215,21 +277,32 @@ function getUvVersion() {
 function installBun() {
   console.error('🔧 Bun not found. Installing Bun runtime...');
 
+  if (AUTO_INSTALL_DISABLED) {
+    console.error('❌ Auto-install disabled by CLAUDE_MEM_NO_AUTO_INSTALL. Install Bun manually:');
+    if (IS_WINDOWS) {
+      console.error('   - winget install Oven-sh.Bun');
+    } else {
+      console.error('   - brew install oven-sh/bun/bun');
+    }
+    console.error('   See https://bun.sh/docs/installation for other options.');
+    throw new Error('Auto-install disabled');
+  }
+
   try {
     if (IS_WINDOWS) {
-      // Windows: Use PowerShell installer
       console.error('   Installing via PowerShell...');
-      execSync('powershell -c "irm bun.sh/install.ps1 | iex"', {
-        stdio: ['pipe', 'pipe', 'inherit'],
-        shell: true
-      });
+      fetchAndRunInstaller(
+        'https://bun.sh/install.ps1',
+        'claude-mem-bun-install.ps1',
+        (p) => `powershell -ExecutionPolicy ByPass -NoProfile -File "${p}"`
+      );
     } else {
-      // Unix/macOS: Use curl installer
-      console.error('   Installing via curl...');
-      execSync('curl -fsSL https://bun.sh/install | bash', {
-        stdio: ['pipe', 'pipe', 'inherit'],
-        shell: true
-      });
+      console.error('   Installing via shell...');
+      fetchAndRunInstaller(
+        'https://bun.sh/install',
+        'claude-mem-bun-install.sh',
+        (p) => `bash "${p}"`
+      );
     }
 
     // Verify installation
@@ -264,11 +337,10 @@ function installBun() {
     console.error('   Please install manually:');
     if (IS_WINDOWS) {
       console.error('   - winget install Oven-sh.Bun');
-      console.error('   - Or: powershell -c "irm bun.sh/install.ps1 | iex"');
     } else {
-      console.error('   - curl -fsSL https://bun.sh/install | bash');
-      console.error('   - Or: brew install oven-sh/bun/bun');
+      console.error('   - brew install oven-sh/bun/bun');
     }
+    console.error('   See https://bun.sh/docs/installation for other options.');
     console.error('   Then restart your terminal and try again.');
     throw error;
   }
@@ -280,21 +352,32 @@ function installBun() {
 function installUv() {
   console.error('🐍 Installing uv for Python/Chroma support...');
 
+  if (AUTO_INSTALL_DISABLED) {
+    console.error('❌ Auto-install disabled by CLAUDE_MEM_NO_AUTO_INSTALL. Install uv manually:');
+    if (IS_WINDOWS) {
+      console.error('   - winget install astral-sh.uv');
+    } else {
+      console.error('   - brew install uv  (macOS)');
+    }
+    console.error('   See https://docs.astral.sh/uv/getting-started/installation/ for other options.');
+    throw new Error('Auto-install disabled');
+  }
+
   try {
     if (IS_WINDOWS) {
-      // Windows: Use PowerShell installer
       console.error('   Installing via PowerShell...');
-      execSync('powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"', {
-        stdio: ['pipe', 'pipe', 'inherit'],
-        shell: true
-      });
+      fetchAndRunInstaller(
+        'https://astral.sh/uv/install.ps1',
+        'claude-mem-uv-install.ps1',
+        (p) => `powershell -ExecutionPolicy ByPass -NoProfile -File "${p}"`
+      );
     } else {
-      // Unix/macOS: Use curl installer
-      console.error('   Installing via curl...');
-      execSync('curl -LsSf https://astral.sh/uv/install.sh | sh', {
-        stdio: ['pipe', 'pipe', 'inherit'],
-        shell: true
-      });
+      console.error('   Installing via shell...');
+      fetchAndRunInstaller(
+        'https://astral.sh/uv/install.sh',
+        'claude-mem-uv-install.sh',
+        (p) => `sh "${p}"`
+      );
     }
 
     // Verify installation
@@ -329,11 +412,10 @@ function installUv() {
     console.error('   Please install manually:');
     if (IS_WINDOWS) {
       console.error('   - winget install astral-sh.uv');
-      console.error('   - Or: powershell -c "irm https://astral.sh/uv/install.ps1 | iex"');
     } else {
-      console.error('   - curl -LsSf https://astral.sh/uv/install.sh | sh');
-      console.error('   - Or: brew install uv (macOS)');
+      console.error('   - brew install uv  (macOS)');
     }
+    console.error('   See https://docs.astral.sh/uv/getting-started/installation/ for other options.');
     console.error('   Then restart your terminal and try again.');
     throw error;
   }
