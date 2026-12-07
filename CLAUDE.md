@@ -92,3 +92,7 @@ This architecture preserves the open-source nature of the project while enabling
 ## Important
 
 No need to edit the changelog ever, it's generated automatically.
+
+## Third-Party Skill or Repo Audits
+
+Before installing, bundling, or vendoring any third-party agent skill, plugin, MCP server, or installable repo, run NVIDIA SkillSpector on it first and summarize findings before giving an install recommendation. The workflow lives at `.claude/commands/scan-skill.md` and is invokable as `/scan-skill`. This applies to anything the user shares with "should I install this?" intent, not to the `claude-mem` working tree itself.
